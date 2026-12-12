@@ -1,0 +1,516 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+
+\graphicspath{{figures/}}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  columns=fullflexible,
+  keywordstyle=\bfseries,
+  showstringspaces=false
+}
+
+\newcommand{\panel}[2]{%
+  \begin{minipage}[t]{0.195\textwidth}\centering
+    \includegraphics[width=\linewidth]{#1}\\[-1pt]{\scriptsize #2}
+  \end{minipage}}
+
+\begin{document}
+
+\title{Behavioral Cloning for Automated Gameplay in Hollow Knight:\\
+An Ensemble Classification Approach}
+
+\author{
+\IEEEauthorblockN{Muhammad Usman}
+\IEEEauthorblockA{Department of Computer Science\\
+Institute of Business Administration, Karachi}
+\and
+\IEEEauthorblockN{Muhammad Abdullah Faraz}
+\IEEEauthorblockA{Department of Computer Science\\
+Institute of Business Administration, Karachi}
+}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a machine learning system for behavioral cloning in the video
+game \emph{Hollow Knight}, formulated as a multi-label classification problem. The
+agent replicates human play during the Gruz Mother boss encounter in the Hall of
+Gods arena. We built a three-phase pipeline: (1) a C\# mod that records synchronized
+frames, positions and button states; (2) an ensemble of small convolutional neural
+networks (CNNs) that take downsampled grayscale frames and a 4-dimensional position
+vector; and (3) a real-time inference loop that streams frames from the game to a
+Python agent over standard input/output and presses keys. On the recorded data
+(17 sessions, 5{,}946 frames) the ensemble reaches ROC AUC between 0.86 and 0.96 per
+action, but at the default 0.5 threshold its per-action accuracy is below the trivial
+``never press'' baseline for the rare actions, because it over-predicts them. We
+report these numbers alongside the qualitative result that the agent plays
+recognisably, and list the evaluation problems that a follow-up must fix.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Behavioral cloning, imitation learning, multi-label classification, game AI, ensemble learning
+\end{IEEEkeywords}
+
+\section{Introduction}
+Behavioral cloning is the most direct form of imitation learning: an agent learns a
+policy by supervised learning on state--action pairs collected from expert
+demonstrations~\cite{goodfellow2016}. We apply it to \emph{Hollow Knight}, a 2D
+action platformer that demands precise control, and frame control as multi-label
+classification: from visual context and positions, predict the state of five inputs
+(Left, Right, Jump, Dash, Attack) at once.
+
+\section{Problem Statement}
+The objective is a minimum viable system that captures expert gameplay, trains a
+model that maps game states to raw button presses, and executes those predictions
+in real time inside the running game.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{agent.jpg}
+  \caption{The agent playing \emph{Hollow Knight} (debug log on the left).}
+  \label{fig:agent}
+\end{figure}
+
+\section{Methodology}
+The system has three phases: data collection, model training and inference.
+
+\subsection{Phase 1: Data Collection (C\# Mod)}
+We wrote a \texttt{DataCollector} mod against the Hollow Knight Modding
+API~\cite{hkapi}. It runs inside the Unity engine, so state and image are captured in
+the same frame update.
+
+\subsubsection{Sampling}
+The collector samples at a fixed interval of about 0.33\,s ($\approx$3\,Hz), trading
+dataset size against coverage. Each sample contains:
+\begin{itemize}
+  \item \textbf{Visuals:} a screen capture at $640\times360$ (scaled from a
+  $1920\times1080$ display).
+  \item \textbf{State vector:} normalized player $(x,y)$ and nearest-enemy $(x,y)$.
+  \item \textbf{Actions:} Boolean states of the five keys.
+\end{itemize}
+
+\subsubsection{Preprocessing}
+Frames are converted to grayscale and downsampled for the network. The resolutions
+used across the experiments were $160\times90$, $320\times180$ and, by mistake,
+$320\times160$ (an aspect-ratio slip that the models tolerated). The three model
+files that were committed to the repository use $160\times75$ single-frame inputs
+(Section~\ref{sec:artifacts}).
+
+\begin{algorithm}[t]
+\caption{Data collection loop (C\#)}
+\begin{algorithmic}[1]
+\State $timer \gets 0$, $interval \gets 0.33$\,s
+\While{game active}
+  \State $timer \gets timer + \Delta t$
+  \If{$timer \ge interval$}
+    \State $P \gets$ \Call{HeroPosition}{}; $E \gets$ \Call{ClosestEnemy}{}
+    \State $A \gets$ \Call{ActiveButtons}{}
+    \State $F \gets$ \Call{CaptureAndResize}{$640, 360$}
+    \State \Call{LogToCSV}{$P, E, A$}; \Call{SaveImage}{$F$}
+    \State $timer \gets 0$
+  \EndIf
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+State and image are captured in the same trigger:
+\begin{lstlisting}[language={[Sharp]C},caption={C\# capture logic}]
+private void UpdateRecordingTimer() {
+  recordingTimer += Time.deltaTime;
+  if (recordingTimer >= csvRecordingInterval) {
+    CapturePlayerData();
+    CaptureScreenFrame();
+    recordingTimer = 0f;
+  }
+}
+private void CapturePlayerData() {
+  var playerData = GetPlayerData(); // position, health
+  var inputData  = GetInputData();  // L, R, Atk, Jump, Dash
+  var enemyData  = GetEnemyData();  // nearest enemy
+  dataBuffer.Add(FormatDataRow(playerData, inputData, enemyData));
+}
+\end{lstlisting}
+
+\subsection{Phase 2: Ensemble Training (Python)}
+\subsubsection{Network}
+\texttt{BehavioralCloningNet} fuses an image with a low-dimensional state vector.
+The image tensor has shape $(B, C, H, W)$, where $C$ is the number of stacked frames
+($C=3$ in the stacked experiments, $C=1$ in the committed models).
+\begin{enumerate}
+  \item Block 1: $5\times5$ convolution (32 filters, padding 2) $\rightarrow$
+  BatchNorm $\rightarrow$ ReLU $\rightarrow$ $2\times2$ max-pool.
+  \item Block 2: $3\times3$ convolution (64 filters, padding 1) $\rightarrow$
+  BatchNorm $\rightarrow$ ReLU $\rightarrow$ $2\times2$ max-pool.
+\end{enumerate}
+Stacked frames enter as input channels, so temporal information is fused at the
+first convolution (early fusion); there is no separate temporal layer. The flattened
+features $v_{\text{vis}}$ are concatenated with the state vector
+$v_{\text{state}}\in\mathbb{R}^4$:
+\begin{equation}
+  v_{\text{joint}} = \operatorname{concat}(v_{\text{vis}}, v_{\text{state}})
+\end{equation}
+and passed through a 256-unit dense layer (BatchNorm, ReLU, dropout
+$p\in\{0.3,0.4,0.5\}$) and a linear layer with 5 logits.
+
+\begin{lstlisting}[language=Python,caption={PyTorch network (abridged)}]
+class BehavioralCloningNet(nn.Module):
+  def __init__(self, image_shape=(1, 60, 80),
+               other_features_dim=4, num_actions=5):
+    super().__init__()
+    self.conv1 = nn.Conv2d(image_shape[0], 32, 5, padding=2)
+    self.conv2 = nn.Conv2d(32, 64, 3, padding=1)
+    self.pool  = nn.MaxPool2d(2, 2)
+    self.fc1 = nn.Linear(self._get_conv_out(image_shape)
+                         + other_features_dim, 256)
+    self.fc2 = nn.Linear(256, num_actions)
+  def forward(self, image, other_features):
+    x = self.pool(F.relu(self.bn1(self.conv1(image))))
+    x = self.pool(F.relu(self.bn2(self.conv2(x))))
+    x = x.view(x.size(0), -1)
+    x = torch.cat([x, other_features], dim=1)
+    return self.fc2(F.relu(self.bn3(self.fc1(x))))
+\end{lstlisting}
+
+\subsubsection{Ensemble search}
+Rather than training one model, we sampled hyperparameters at random and kept
+candidates that passed an acceptance test (``filter and collect''). Models trained for
+up to 100 epochs with early stopping (patience 15). The search space was:
+learning rate $\{5\mathrm{e}{-5}, 1\mathrm{e}{-4}, 5\mathrm{e}{-4}\}$; dropout
+$\{0.3,0.4,0.5\}$; weight decay $\{1\mathrm{e}{-5},1\mathrm{e}{-4},5\mathrm{e}{-4}\}$;
+batch size $\{32,64\}$; input $160\times90$ or $320\times160$; loss
+\texttt{BCEWithLogits} with positive-class weights, or focal loss~\cite{lin2017focal}
+with $\gamma=2$. Rare actions were also oversampled with a weighted random sampler.
+
+\textbf{Acceptance criterion.} A candidate joined the ensemble only if its validation
+accuracy exceeded 50\% for every action. This only rules out degenerate models: with
+Jump and Dash pressed in about 5\% of frames, a model that never presses them passes
+easily (Table~\ref{tab:metrics}). A per-action F1 or AUC threshold would have been a
+meaningful filter.
+
+\begin{algorithm}[t]
+\caption{Ensemble search}
+\begin{algorithmic}[1]
+\Require dataset $D$, target size $K$, search space $S$
+\State $Ensemble \gets \emptyset$
+\While{$|Ensemble| < K$}
+  \State $H \gets$ \Call{Sample}{$S$}; $M \gets$ \Call{InitModel}{$H$}
+  \State \Call{Train}{$M, D, H.\text{loss}$}
+  \If{per-action validation accuracy of $M > 0.5$ for all actions}
+    \State $Ensemble \gets Ensemble \cup \{M\}$
+  \EndIf
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Phase 3: Real-Time Inference}
+\subsubsection{IPC}
+Screen capture from Python lagged the game loop, so the inference mod sends raw image
+bytes to the Python agent over standard input/output pipes, where the frames are
+reconstructed.
+
+\subsubsection{Action execution}
+We could not override the game's internal input interface, so the agent simulates key
+presses with PyAutoGUI (its default pause set to zero). This adds a little latency but
+lets the agent play exactly as a user would.
+
+\begin{algorithm}[t]
+\caption{Inference loop}
+\begin{algorithmic}[1]
+\State $H \gets$ deque of size 3
+\While{receiving data}
+  \State $(F, s) \gets$ \Call{ReadFromPipe}{}; $H.\text{append}(F)$
+  \State $z \gets \frac{1}{K}\sum_{k} M_k(\text{stack}(H), s)$ \Comment{mean logits}
+  \State $p \gets \sigma(z)$
+  \ForAll{actions $a$}
+    \If{$p_a > 0.17$} \Call{Press}{$a$} \Else\ \Call{Release}{$a$} \EndIf
+  \EndFor
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Aggregation.} We average the raw logits of the ensemble members and then
+apply the sigmoid, rather than averaging probabilities. This is a soft vote in which
+a confident member counts for more, instead of being capped near 0 or 1 by the
+sigmoid.
+
+\begin{lstlisting}[language=Python,caption={Key simulation}]
+def execute_actions(self, predictions):
+  threshold = 0.17
+  desired_holds = set()
+  for i, action in enumerate(self.action_columns):
+    if predictions[i] > threshold:
+      key = self.action_keys[action]
+      if action in ['attacking', 'dashing']:
+        pyautogui.press(key)       # tap
+      else:
+        desired_holds.add(key)     # hold
+  for key in self.pressed_keys - desired_holds:
+    pyautogui.keyUp(key)
+  for key in desired_holds - self.pressed_keys:
+    pyautogui.keyDown(key)
+  self.pressed_keys = desired_holds
+\end{lstlisting}
+
+\subsection{Approaches Tested and Discarded}
+\begin{itemize}
+  \item \textbf{Single-frame input.} One grayscale frame missed the motion context
+  that jumps and dashes depend on.
+  \item \textbf{Full $640\times360$ input.} Much slower to train and more memory, with
+  no clear gain over $320\times180$: the enemy silhouette and platforms survive
+  downsampling.
+  \item \textbf{PCA on flattened images.} Lost the spatial structure needed to judge the
+  relative positions of the knight and the enemy.
+  \item \textbf{Specialised experts.} Separate movement, combat and traversal models
+  overfitted to their sub-task and missed co-occurrences (attacking often coincides
+  with jumping), giving disjointed play. One global model did better.
+  \item \textbf{Meta-learner stacking.} An L1/L2 regression layer over the global and
+  expert models did not learn stable weights; it collapsed to an average or to one
+  model.
+  \item \textbf{Derived kinematics.} Explicit player/enemy velocity and distance
+  features gave no measurable gain and added noise when tracking was imperfect; the
+  stacked frames and raw positions appear to carry the same information.
+\end{itemize}
+
+\section{Dataset and Analysis}
+All data comes from the Gruz Mother fight in the Hall of Gods, chosen for its fixed
+arena boundaries and consistent lighting. The dataset has 17 sessions and 5{,}946
+synchronized frames.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{action_distribution.png}
+  \caption{How often each key is pressed. Attacking is most frequent (30.6\%),
+  followed by horizontal movement (24.7\%, 24.6\%); Dashing (5.4\%) and Jumping
+  (4.7\%) are rare.}
+  \label{fig:dist}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{top10_combinations.png}
+  \caption{The ten most common key combinations. Single keys dominate, which suggests
+  3 samples per second is too slow to capture quick simultaneous inputs.}
+  \label{fig:combos}
+\end{figure}
+
+The dominance of Attack over Jump and Dash reflects the aggressive boss-fight focus
+of the demonstrations. This imbalance is why we used weighted losses and focal loss;
+without them the model defaults to never pressing the rare keys.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.32\textwidth]{history_model1.png}\hfill
+  \includegraphics[width=0.32\textwidth]{history_model2.png}\hfill
+  \includegraphics[width=0.32\textwidth]{history_model3.png}
+  \caption{Training histories. Left: Model 1 (LR $10^{-4}$, dropout 0.4,
+  $160\times90$). Middle: Model 2 (LR $5\cdot10^{-4}$, dropout 0.4, $320\times160$).
+  Right: Model 3 (LR $10^{-4}$, dropout 0.3, $320\times160$). Partial-match accuracy
+  settles near 0.8. Validation loss rises while training loss falls, which is the
+  usual sign of overfitting on a dataset this small.}
+  \label{fig:history}
+\end{figure*}
+
+\section{Results}
+\subsection{Metrics}
+The \emph{exact match ratio} counts a sample as correct only if all five predicted
+bits match:
+\begin{equation}
+\mathrm{EMR} = \frac{1}{N}\sum_{i=1}^{N} \mathbb{I}(y_i = \hat{y}_i).
+\end{equation}
+\emph{Partial match} (Hamming) accuracy is the fraction of individual labels that are
+correct:
+\begin{equation}
+\mathrm{PMA} = \frac{1}{NC}\sum_{i=1}^{N}\sum_{j=1}^{C} \mathbb{I}(y_{ij} = \hat{y}_{ij}),
+\quad C = 5.
+\end{equation}
+The training curves log both; the exact match ratio of the final ensemble was not
+recorded, so it is not reported here.
+
+\subsection{Per-action results}
+\begin{figure*}[t]
+  \centering
+  \panel{roc_moving_left.png}{Move left (0.86)}\hfill
+  \panel{roc_moving_right.png}{Move right (0.87)}\hfill
+  \panel{roc_attacking.png}{Attack (0.90)}\hfill
+  \panel{roc_jumping.png}{Jump (0.95)}\hfill
+  \panel{roc_dashing.png}{Dash (0.96)}
+  \\[4pt]
+  \panel{cm_moving_left.png}{Move left}\hfill
+  \panel{cm_moving_right.png}{Move right}\hfill
+  \panel{cm_attacking.png}{Attack}\hfill
+  \panel{cm_jumping.png}{Jump}\hfill
+  \panel{cm_dashing.png}{Dash}
+  \caption{Top: ROC curves per action (AUC in brackets). Bottom: confusion matrices at
+  threshold 0.5; false positives dominate the errors for every action.}
+  \label{fig:roc}\label{fig:cm}
+\end{figure*}
+
+Table~\ref{tab:metrics} is computed from the ensemble's confusion matrices at the
+default 0.5 threshold. These were produced by \texttt{eval.py} over all 5{,}929 usable
+frames, \emph{including the training frames}, so they are optimistic.
+
+\begin{table}[t]
+\centering
+\caption{Ensemble at threshold 0.5 (all 5{,}929 frames, training data included).
+``Never press'' is the accuracy of always predicting 0.}
+\label{tab:metrics}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccccc}
+\toprule
+Action & Share & Acc. & Never press & Recall & Prec. & AUC \\
+\midrule
+Move left  & 24.8\% & 0.740 & 0.752 & 0.86 & 0.49 & 0.86 \\
+Move right & 24.7\% & 0.773 & 0.753 & 0.81 & 0.53 & 0.87 \\
+Attack     & 30.7\% & 0.783 & 0.693 & 0.88 & 0.60 & 0.90 \\
+Jump       &  4.7\% & 0.760 & 0.953 & 0.95 & 0.16 & 0.95 \\
+Dash       &  5.5\% & 0.836 & 0.945 & 0.94 & 0.24 & 0.96 \\
+\midrule
+Mean (PMA) &        & 0.778 & 0.819 &      &      &      \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three things stand out.
+\begin{enumerate}
+  \item \textbf{Ranking is good.} AUC is 0.86--0.96, and highest for the rare Jump
+  and Dash: the model scores the right frames higher.
+  \item \textbf{Threshold accuracy is not.} At 0.5 the model presses Jump in 1{,}674
+  frames when only 279 need it, so its partial-match accuracy (0.778) is below the
+  ``never press'' baseline (0.819). The positive-class weights and oversampling push
+  probabilities up for rare actions.
+  \item \textbf{The ``$\approx$0.9 for Jump/Dash'' figure in the training curves}
+  is close to the 0.95 that ``never press'' achieves, so accuracy alone does not show
+  that the model learned those actions; recall and AUC do.
+\end{enumerate}
+
+\subsection{Distribution of predictions}
+\begin{figure*}[t]
+  \centering
+  \panel{kde_moving_left.png}{Move left}\hfill
+  \panel{kde_moving_right.png}{Move right}\hfill
+  \panel{kde_attacking.png}{Attack}\hfill
+  \panel{kde_jumping.png}{Jump}\hfill
+  \panel{kde_dashing.png}{Dash}
+  \\[4pt]
+  \panel{qq_moving_left.png}{Move left}\hfill
+  \panel{qq_moving_right.png}{Move right}\hfill
+  \panel{qq_attacking.png}{Attack}\hfill
+  \panel{qq_jumping.png}{Jump}\hfill
+  \panel{qq_dashing.png}{Dash}
+  \caption{Top: class-conditional densities of predicted probability, scaled by class
+  share; movement classes overlap heavily, Jump and Dash positives peak at high
+  probabilities. Bottom: Q-Q plots of predicted probabilities against normal (left half of
+  each panel) and uniform (right half) references.}
+  \label{fig:kde}\label{fig:qq}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{violin.png}
+  \caption{Predicted probabilities split by true label. Jump and Dash separate most
+  cleanly; Attack and movement overlap more.}
+  \label{fig:violin}
+\end{figure}
+
+The violin plots (Fig.~\ref{fig:violin}) and class-conditional density plots
+(Fig.~\ref{fig:kde}) agree with the AUCs: positives for Jump and Dash sit at clearly
+higher probabilities than negatives, while left/right movement and attacking overlap.
+This matches what we saw in play: the agent picks reasonable moments to jump and dash
+but is less consistent about direction and attacks, which points to inconsistent
+behaviour in the demonstrations themselves.
+
+The Q-Q plots (Fig.~\ref{fig:qq}) compare each action's predicted probabilities with
+normal and uniform reference distributions. They follow the uniform line closely: the
+model's outputs are spread across the whole $[0,1]$ range instead of clustering near 0
+and 1. In other words the model is rarely confident, which is consistent with the
+threshold having to be tuned by hand.
+
+\subsection{Inference behaviour and threshold}
+Offline, the model over-predicts at 0.5. Live in the game, however, its
+probabilities were noticeably lower and few actions crossed 0.5, so we lowered the
+threshold to 0.17 by hand until it acted with human-like timing. The gap between
+offline and live confidence is a sign of distribution shift between recorded and live
+frames (different capture path, timing and visited states), and the dataset
+($\approx$6{,}000 frames) is too small to generalise past it.
+
+Qualitatively the agent moves around the arena, jumps between platforms and attacks
+the boss in a recognisably human way. We did not measure win rate or damage dealt, so
+this is an observation, not a result. We also suspect the model memorises near-exact
+image-to-action mappings rather than learning invariant features; coarser (binned)
+positions and stronger image normalisation might reduce this.
+
+\subsection{Limitations}
+\label{sec:artifacts}
+\begin{itemize}
+  \item \textbf{Leaky validation.} Train and validation sets are a random 80/20 split
+  of frames pooled from all sessions. Frames 0.33\,s apart are near-duplicates, so
+  validation scores overstate generalisation. A split by session is needed.
+  \item \textbf{Evaluation on training data.} Table~\ref{tab:metrics} includes the
+  training frames.
+  \item \textbf{No task metric.} No win rate, damage or survival time was recorded.
+  \item \textbf{Artifacts.} The repository (branch \texttt{archive/stack-frames}) holds
+  three committed models with single-frame $160\times75$ inputs; the three-frame-stack
+  models behind the training histories in Fig.~\ref{fig:history} were not committed,
+  and neither was the dataset.
+\end{itemize}
+
+\section{Conclusion}
+We built an end-to-end behavioral cloning pipeline for \emph{Hollow Knight}: a C\# mod
+for synchronized data capture, a CNN ensemble with logit averaging, and a real-time
+agent driven over pipes. The ensemble ranks actions well (AUC 0.86--0.96) and the
+agent plays recognisably, but thresholded accuracy does not beat a trivial baseline,
+the operating threshold was set by hand, and the validation protocol leaks. The
+pipeline works; the evaluation does not yet support stronger claims.
+
+\section{Future Work}
+\begin{itemize}
+  \item \textbf{Evaluation first:} session-level splits, per-action F1 and exact
+  match on held-out sessions, and in-game metrics (win rate, damage, survival time).
+  \item \textbf{Explainability:} Grad-CAM or attention maps to check whether the
+  model looks at the boss and the knight or at background art.
+  \item \textbf{Sequence models:} GRU/LSTM, masked-transformer and state-space models
+  over longer histories, which suit platforming physics better than three stacked
+  frames.
+  \item \textbf{Data:} sample faster than 3\,Hz, record several players with player
+  IDs, and filter inconsistent demonstrations; model distinct play styles (e.g.\ with
+  mixture density outputs) instead of averaging them.
+  \item \textbf{Hybrid learning:} use the cloned policy to initialise reinforcement
+  learning from demonstrations, so the agent can correct the expert's mistakes.
+  \item \textbf{Generalisation:} other bosses and other 2D platformers.
+\end{itemize}
+
+\appendix[Revision note (December 2026)]
+This is a revised version of the course report submitted in December 2025. The
+system, data and figures are unchanged. Corrections:
+(1) input resolutions and the committed models' input shape are stated accurately;
+(2) the acceptance criterion is described as ``$>$50\% per action'' and its weakness
+is noted;
+(3) Table~\ref{tab:metrics} was added, computed from the confusion matrices already in
+the report, with a ``never press'' baseline; the original text said the 0.5 threshold
+produced mostly false negatives, but the matrices show mostly false positives;
+(4) ``temporal convolutions'' corrected to early fusion of stacked frames;
+(5) the Q-Q plots are read as spread-out probabilities rather than outputs of 0.5;
+(6) the exact match ratio is stated as not reported, and an unsupported claim that the
+ensemble ``significantly stabilized'' performance was removed;
+(7) a limitations section (leaky split, evaluation on training data, no task metric)
+was added;
+(8) the rising validation loss in the training curves is described as overfitting
+rather than as a validation-set representation problem;
+(9) the Modding API URL was corrected and references are now cited.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

@@ -4,3 +4,6 @@ HKData
 GEMINI.MD
 obj
 evaluation_results
+
+__pycache__/
+*.pyc

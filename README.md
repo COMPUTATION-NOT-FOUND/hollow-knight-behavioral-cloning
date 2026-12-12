@@ -1,5 +1,21 @@
 # Hollow Knight AI - Behavioral Cloning Agent
 
+> **Status: stale.** Machine Learning course project (IBA Karachi, Fall 2025), released as is.
+> A rework with sequence models and player embeddings is planned; this version is kept as the
+> baseline (tag `v0-stack-frames`, branch `archive/stack-frames`).
+>
+> **Report:** [docs/report/report.pdf](docs/report/report.pdf) (LaTeX source in `docs/report/`),
+> revised December 2026 with a revision note listing the corrections.
+>
+> **Authors:** Muhammad Usman and Muhammad Abdullah Faraz. Copied from
+> [Hypxr-7/Hollow-Knight-AI](https://github.com/Hypxr-7/Hollow-Knight-AI) with full history.
+>
+> **Known gaps:** the dataset (17 sessions, 5,946 frames) is not included. The three models in
+> `model/` are single-frame 160x75 models with 4 position features, from an earlier run than the
+> code here: `src/train.py` at this commit trains 3-frame stacks with 15 features. `agent.py` reads
+> `model_info.json` and adapts to either. `eval.py` evaluates on all data, training frames included,
+> and `train.py` splits frames at random, so validation scores are optimistic.
+
 This project implements an AI agent that learns to play *Hollow Knight* using behavioral cloning. It captures gameplay data, trains an ensemble of Convolutional Neural Networks (CNNs), and runs an inference agent that interacts with the game in real-time.
 
 ## Project Structure
@@ -13,14 +29,15 @@ Hollow-Knight-AI/
 │   ├── train.py            # Trains the behavioral cloning model (Ensemble)
 │   ├── agent.py            # Inference Server (Receives images -> Predicts actions)
 │   ├── eval.py             # Evaluates model performance and generates plots
-│   └── process_data.py     # (Optional) Converts raw recording data to PNGs
-├── HKData/                 # Dataset Directory
+│   ├── explain.py          # Grad-CAM saliency maps
+│   └── model_test.py       # Runs the models on frames, logs the keys they would press (test_report.json)
+├── HKData/                 # Dataset directory (not included; set DATA_DIR in src/train.py)
 │   ├── hk_actions_*.csv    # Recorded player actions & state
 │   └── frames_*/           # Recorded gameplay frames
 ├── model/                  # Saved Models
 │   └── ensemble_*/         # Individual ensemble member models (weights + info)
-├── runs/                   # TensorBoard logs
-└── evaluation_results/     # Output plots from eval.py
+├── runs/                   # TensorBoard logs (generated)
+└── evaluation_results/     # Output plots from eval.py (generated)
 ```
 
 ## Setup
@@ -58,7 +75,7 @@ python src/train.py
 *   **Features:**
     *   **Ensemble Learning:** Trains multiple models and keeps the best ones (default: 3).
     *   **Frame Stacking:** Uses previous frames (default: 3) to understand motion.
-    *   **Feature Engineering:** Calculates velocity, speed, and distance features automatically.
+    *   **Feature Engineering:** Calculates velocity, speed, and distance features automatically. (The report found these gave no measurable gain; the committed models use positions only.)
     *   **Imbalance Handling:** Uses `WeightedRandomSampler` and `FocalLoss` to handle rare actions.
     *   **Mixed Precision:** Uses AMP for faster training on GPUs.
     *   **TensorBoard:** Logs metrics to `runs/`. View with `tensorboard --logdir runs`.
